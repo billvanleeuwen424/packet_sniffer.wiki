@@ -1,6 +1,8 @@
 # Architecture
 
-> **Status: Draft.** This document captures architectural decisions made during the requirements and test planning phases. It will be refined as implementation begins. Sections marked *(TBD)* are open questions that must be resolved before implementing the relevant feature.
+> **Status:** Design complete for UC-01 (v0.1). Sections for later use cases will be added as each release is planned.
+>
+> **Audience:** AI agents, junior Rust engineers, and reviewers.
 >
 > **Derivation basis:** [Use Cases](Use-Cases), [Requirements](Requirements), [Test Plan](Test-Plan).
 
@@ -8,309 +10,315 @@
 
 ## 1. Goals and Constraints
 
-- **Learning-oriented** — the packet capture layer is implemented from scratch (raw sockets, no third-party capture library as the main production dependency). This is an explicit project goal.
-- **Testable by design** — dependency injection via traits is used from day one so that tests do not require elevated privileges or live network traffic. See [Test Plan § 2](Test-Plan).
-- **TUI-first** — the primary interface is an interactive terminal application; no web or GUI front-end is planned.
-- **Linux** — initial target platform. Cross-platform support is not a current goal.
+- **Learning-oriented** — the packet capture layer is implemented from scratch using Linux raw sockets. No third-party capture library is used as a production dependency. This is an explicit project goal.
+- **Testable by design** — trait-based dependency injection is used from day one so that tests do not require elevated privileges or live network traffic. See [Test Plan](Test-Plan) § 2.
+- **TUI-first** — the primary interface is an interactive terminal application. No web or GUI front-end is planned.
+- **Linux only** — initial target platform. Cross-platform support is not a current goal.
 
 ---
 
-## 2. High-Level Component Map
+## 2. Architectural Decisions
+
+These decisions are fixed for the current scope. Each one records the reasoning so that future contributors understand the trade-offs and know when revisiting is appropriate.
+
+### AD-01: Concurrency model — OS threads + `mpsc` channel
+
+**Decision:** The capture loop and TUI event loop run on separate OS threads. A `std::sync::mpsc` channel carries `RawFrame` values from the capture thread to the main (TUI) thread.
+
+**Rationale:** `tokio` (Rust's standard async runtime) is the right tool when multiplexing *many* concurrent I/O operations — a web server, a database connection pool, parallel HTTP requests. This application has exactly two concurrent concerns. The additional complexity `tokio` brings is not justified here, especially because `AF_PACKET` raw sockets have no native async support: integrating them with `tokio` would require non-trivial `AsyncFd` wrapping or a hidden blocking thread anyway. Two plain OS threads with a channel is the simpler, more transparent solution.
+
+**Upgrade path:** If the tool gains features that benefit from async I/O (e.g., a remote export endpoint, async DNS lookups for address annotation), migrating to `tokio` is straightforward. This decision does not foreclose that option.
+
+### AD-02: Crate layout — single crate
+
+**Decision:** All code lives in one Cargo crate (`packet_sniffer/`). No Cargo workspace.
+
+**Rationale:** A workspace adds configuration and build overhead without benefit at this scope. The capture code is not shared with any other binary.
+
+**Upgrade path:** If the capture library is later wanted as a standalone dependency (e.g., for a separate analysis tool), extract it into a workspace sub-crate at that point.
+
+### AD-03: Interface selection — include all interfaces
+
+**Decision:** The interface selection prompt lists every interface reported by the OS, including loopback (`lo`) and virtual interfaces (e.g., `docker0`, `virbr0`).
+
+**Rationale:** Filtering by a name-prefix heuristic risks hiding interfaces the user actually wants to capture on. A complete list is easier to explain and debug. Resolves FQ-03 from [Requirements](Requirements).
+
+### AD-04: Mid-session interface failure — exit with error
+
+**Decision:** If the capture interface becomes unavailable while the session is running (e.g., cable unplugged, Wi-Fi disconnects), the tool displays an error in the TUI status bar and exits with a non-zero code.
+
+**Rationale:** Simplest safe behaviour for v0.1. Pause and retry logic are more user-friendly but significantly more complex to implement.
+
+**Upgrade path:** FQ-01 in [Requirements](Requirements) tracks this as a future question. Implement pause-and-display-error before retry if this becomes a requested feature.
+
+---
+
+## 3. System Overview
+
+The application is a single binary with two runtime threads and four logical layers.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                     packet_sniffer process                       │
-│                                                                  │
-│  ┌──────────┐    ┌─────────────────────────────────────────┐   │
-│  │  main.rs  │───▶│                  App                    │   │
-│  │  (thin)   │    │                                         │   │
-│  └──────────┘    │  ┌──────────────┐  ┌─────────────────┐  │   │
-│                  │  │ PacketBuffer │  │   FilterState   │  │   │
-│  ┌──────────┐    │  │ (ring buf)   │  │ (startup+live)  │  │   │
-│  │   Args   │    │  └──────┬───────┘  └────────┬────────┘  │   │
-│  │  (clap)  │    │         │                   │           │   │
-│  └──────────┘    │  ┌──────▼───────────────────▼────────┐  │   │
-│                  │  │              TUI Layer              │  │   │
-│                  │  │  (ratatui Terminal<CrosstermBackend>)│  │   │
-│                  │  │   PacketList │ DetailPane │ StatusBar│  │   │
-│                  │  │             │ StatsPanel │ FilterBar │  │   │
-│                  │  └─────────────────────────────────────┘  │   │
-│                  └──────────┬──────────────────┬─────────────┘   │
-│                             │                  │                  │
-│                    ┌────────▼──────┐  ┌────────▼──────┐          │
-│                    │ PacketSource  │  │ InterfaceProv │          │
-│                    │    (trait)    │  │    (trait)    │          │
-│                    └────────┬──────┘  └────────┬──────┘          │
-│                             │                  │                  │
-│                    ┌────────▼──────┐  ┌────────▼──────┐          │
-│                    │RawSocketSource│  │OsInterfaceProv│          │
-│                    │(custom, Linux │  │(getifaddrs /  │          │
-│                    │ AF_PACKET)    │  │ /proc/net/dev)│          │
-│                    └───────────────┘  └───────────────┘          │
+│                     packet_sniffer binary                       │
+│                                                                 │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │ main thread (TUI)                                         │  │
+│  │                                                           │  │
+│  │   Args (clap) ──▶ App ──▶ TUI (ratatui / crossterm)     │  │
+│  │                    ▲                                      │  │
+│  │                    │ RawFrame  (mpsc::Receiver)           │  │
+│  └────────────────────┼──────────────────────────────────────┘  │
+│                       │                                         │
+│  ┌────────────────────┼───────────────────────────────────────┐ │
+│  │ capture thread     │                                       │ │
+│  │                    │                                       │ │
+│  │   RawSocketSource ─┘  (mpsc::Sender)                       │ │
+│  │   (AF_PACKET socket, blocking recvfrom loop)               │ │
+│  └────────────────────────────────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+**What each part does:**
+
+| Part | Responsibility |
+|---|---|
+| **Args** | Parses CLI flags using `clap`. Runs first, before anything else. |
+| **App** | Owns all application state. Drives the event loop on the main thread. |
+| **TUI** | Renders the terminal UI (ratatui) and reads keyboard events (crossterm). Lives on the main thread. |
+| **RawSocketSource** | Opens an `AF_PACKET` raw socket. Calls `recvfrom` in a blocking loop on the capture thread. Sends each frame down the channel. |
+
+**Why the TUI owns the main thread:** Terminal state (raw mode, alternate screen) is tied to the process's standard I/O. Keeping the TUI on the main thread avoids cross-thread terminal ownership issues and matches the standard `ratatui` usage pattern.
+
 ---
 
-## 3. Components
+## 4. Data Flow — UC-01
 
-### 3.1 `main.rs` — Entry Point (thin wrapper)
-
-`main.rs` is intentionally minimal. Its only responsibilities are:
-
-1. Parse CLI arguments with `clap`.
-2. Construct the real implementations of `InterfaceProvider` and `PacketSource`.
-3. Hand everything to `App::new(...)` and call `.run()`.
-
-No business logic lives in `main.rs`. This keeps the entire application testable without going through a process boundary.
-
-```rust
-fn main() -> Result<(), AppError> {
-    let args = Args::parse();
-    let interfaces = OsInterfaceProvider::new();
-    // Interface selection / validation happens inside App::new
-    let app = App::new(args, interfaces)?;
-    app.run()
-}
-```
-
-### 3.2 `Args` — CLI Argument Parsing
-
-Parsed by [`clap`](https://crates.io/crates/clap) (derive API).
-
-| Flag | Type | Required | Notes |
-|---|---|---|---|
-| `--interface <name>` | `Option<String>` | No | Skip selection prompt if provided |
-| `--host <addr>` | `Option<String>` | No | UC-05 startup filter |
-| `--port <num>` | `Option<u16>` | No | UC-05 startup filter |
-| `--proto <name>` | `Option<String>` | No | UC-05 startup filter |
-| `--output <path>` | `Option<PathBuf>` | No | UC-07 streaming export |
-| `--format <fmt>` | `Option<String>` | No | UC-07 export format override |
-| `--all` | `bool` | No | Explicit "no filter" flag (UC-05) |
-
-### 3.3 `App` — Core Application State
-
-The central struct. Owns all application state and drives the event loop.
-
-```rust
-pub struct App<S: PacketSource, I: InterfaceProvider> {
-    mode:    AppMode,          // SelectInterface | Capturing
-    source:  S,
-    buffer:  PacketBuffer,     // ring buffer of parsed packets
-    filter:  FilterState,      // startup + live filter
-    stats:   SessionStats,     // UC-04
-    tui:     Tui,              // ratatui wrapper
-    // ...
-}
-```
-
-**`AppMode`:**
-
-```rust
-enum AppMode {
-    SelectInterface { interfaces: Vec<InterfaceName>, selected: usize },
-    Capturing { interface: InterfaceName },
-}
-```
-
-The mode transitions from `SelectInterface` to `Capturing` once the user picks an interface (or if `--interface` is given at launch).
-
-### 3.4 TUI Layer — `ratatui`
-
-**Chosen framework:** [`ratatui`](https://ratatui.rs/)
-
-**Rationale:**
-- Most actively maintained Rust TUI library as of 2025.
-- `TestBackend` renders to an in-memory buffer — essential for the headless testing strategy in the test plan.
-- `insta` snapshot testing integrates directly with `TestBackend::buffer()`.
-- Widely documented; large ecosystem of widget examples.
-
-**Terminal backend (production):** `CrosstermBackend` — crossterm handles raw mode, terminal resize events, and key events cross-platform.
-
-**Terminal backend (tests):** `TestBackend` — no real terminal; buffer is inspected or snapshot-compared by tests.
-
-**Layout (from R-TUI-01, R-TUI-05):**
+This is the sequence of events from binary launch through to the packet list populating. Later use cases extend this flow but do not replace it.
 
 ```
-┌─────────────────────┬────────────────────────────┐
-│   Packet List       │                            │
-│   (scrollable)      │      Detail Pane           │
-│                     │      (full height)         │
-│                     │      hidden until packet   │
-├─────────────────────│      is highlighted        │
-│   Stats Panel       │                            │
-│   (bottom-left)     │                            │
-├─────────────────────┴────────────────────────────┤
-│   Status Bar  [interface] [capturing] [filter]   │
-└──────────────────────────────────────────────────┘
+1.  main() parses Args via clap
+2.  OsInterfaceProvider enumerates available network interfaces from the OS
+3a. IF --interface <name> was given:
+        validate the named interface exists in the list
+        if not found → print error to stderr, exit non-zero (R-01-09)
+3b. IF --interface was NOT given:
+        App enters SelectInterface mode
+        TUI renders numbered interface list
+        user types a number and presses Enter
+        App transitions to Capturing mode
+4.  RawSocketSource::open(iface):
+        open AF_PACKET SOCK_RAW socket
+        bind to the selected interface
+        enable promiscuous mode        ← deliberate: captures all frames on the segment,
+                                         not only frames addressed to this host
+        if permission denied → print error to stderr, exit non-zero (R-01-10)
+5.  Capture thread spawned:
+        loop: recvfrom() → RawFrame { bytes, timestamp } → sender.send(frame)
+6.  Main thread enters TUI event loop (tick rate: ~16 ms / 60 fps):
+        loop:
+          a. drain receiver.try_recv() → push any arrived frames into in-memory storage
+          b. crossterm::event::poll(Duration::from_millis(16))
+               → blocks up to 16 ms waiting for a keyboard or resize event
+               → if an event arrived → handle_event(event)
+          c. terminal.draw()     → render current App state to screen
+          d. if app.should_quit() → break
+7.  On quit (q pressed or error):
+        drop the channel sender (signals capture thread to stop)
+        restore terminal to normal mode
+        exit with appropriate code
 ```
 
-The filter input bar (UC-06) overlays the bottom of the screen when active, replacing or sitting above the status bar.
+> **Note for junior engineers:** Steps 6a, 6b, and 6c run on every tick of the *same loop*. Step 6b's `poll()` call is the loop's natural sleep — it yields the CPU for up to 16 ms while waiting for input. During that time the capture thread runs freely. Any burst of frames that arrives between ticks is buffered by the channel and drained in bulk on the next 6a pass.
 
-### 3.5 Packet Capture Layer — Custom
+---
 
-**Decision:** The packet capture layer is implemented from scratch using Linux raw sockets (`AF_PACKET` / `SOCK_RAW`). No third-party capture library (`pcap`, `pnet`) is used as a production dependency. This is an explicit learning goal.
+## 5. Module Structure
 
-**Implementation sketch:**
+For UC-01, only the modules listed below need to exist. Modules for later use cases are listed separately and should not be created early.
 
-```rust
-pub struct RawSocketSource {
-    fd:        RawFd,          // AF_PACKET SOCK_RAW socket
-    iface:     InterfaceName,
-    started_at: Instant,
-}
-
-impl RawSocketSource {
-    pub fn open(iface: &InterfaceName) -> Result<Self, CaptureError> {
-        // socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))
-        // bind to iface (setsockopt SO_BINDTODEVICE or via sockaddr_ll)
-        // setsockopt PACKET_ADD_MEMBERSHIP for promiscuous mode
-    }
-}
-
-impl PacketSource for RawSocketSource {
-    fn next_packet(&mut self) -> Option<RawFrame> {
-        // recvfrom on the raw fd, returns raw Ethernet frame bytes
-    }
-}
+```
+packet_sniffer/
+├── Cargo.toml
+└── src/
+    ├── main.rs           -- entry point; constructs real implementations; calls App::run()
+    ├── args.rs           -- clap CLI argument struct (Args)
+    ├── error.rs          -- AppError, CaptureError, InterfaceError
+    ├── app.rs            -- App struct, AppMode enum, event loop
+    ├── capture/
+    │   ├── mod.rs        -- PacketSource trait, RawFrame type
+    │   ├── socket.rs     -- RawSocketSource (AF_PACKET raw socket implementation)
+    │   └── interface.rs  -- InterfaceProvider trait, OsInterfaceProvider
+    └── tui/
+        ├── mod.rs        -- Tui struct (terminal setup and teardown)
+        └── ui.rs         -- render() function; packet list widget and status bar
 ```
 
-`CAP_NET_RAW` is required to open the socket. Failure here produces the error handled by R-01-10.
+**Test support files:**
 
-### 3.6 `PacketSource` Trait *(core testability seam)*
-
-```rust
-pub trait PacketSource {
-    fn next_packet(&mut self) -> Option<RawFrame>;
-}
-
-/// A raw captured Ethernet frame.
-pub struct RawFrame {
-    pub data:      Vec<u8>,
-    pub timestamp: Duration,  // relative to session start
-}
+```
+tests/
+├── cli.rs              -- Tier 2: assert_cmd process-level tests (R-01-09, R-01-10)
+└── fixtures/           -- Rust const byte-array literals (not binary files)
+    ├── eth_ipv4_tcp_syn.rs
+    ├── eth_ipv4_udp.rs
+    └── eth_arp.rs
 ```
 
-**Implementations:**
+**Modules added in later releases (do not create for UC-01):**
 
-| Type | Used in | Description |
+| Module | Added in | Purpose |
 |---|---|---|
-| `RawSocketSource` | Production binary | Real `AF_PACKET` socket |
-| `MockPacketSource` | Tests | `VecDeque<RawFrame>` of fixture bytes; no socket |
+| `src/parser.rs` | UC-02/03 | Parse `RawFrame` bytes into structured protocol fields |
+| `src/buffer.rs` | UC-02 | `PacketBuffer` ring buffer with configurable cap |
+| `src/stats.rs` | UC-04 | `SessionStats` (throughput, protocol mix, top talkers) |
+| `src/filter.rs` | UC-05/06 | `FilterState` and filter grammar parser |
+| `src/tui/detail.rs` | UC-03 | Detail pane widget |
+| `src/tui/stats.rs` | UC-04 | Stats panel widget |
+| `src/export.rs` | UC-07 | Session log export |
 
-### 3.7 `InterfaceProvider` Trait *(core testability seam)*
+---
 
-```rust
-pub trait InterfaceProvider {
-    fn list_interfaces(&self) -> Result<Vec<InterfaceName>, InterfaceError>;
-}
+## 6. Key Abstractions
+
+These are the most important types and traits. Understanding them is enough to navigate and contribute to the codebase.
+
+### `PacketSource` — testability seam #1
+
+A trait with one method: give me the next captured frame.
+
+```
+PacketSource
+  next_packet() → Option<RawFrame>
+
+Implementations:
+  ChannelSource     — production: wraps mpsc::Receiver<RawFrame>; lives on the main thread;
+                      called by App on each tick to drain newly-arrived frames
+  MockPacketSource  — tests:      returns pre-built byte arrays from fixtures
 ```
 
-**Implementations:**
+**How this connects to `RawSocketSource`:** `RawSocketSource` is **not** a `PacketSource`. It is an internal detail of the capture thread: it opens the `AF_PACKET` socket, runs the blocking `recvfrom()` loop, and writes each `RawFrame` into the `mpsc::Sender` end of the channel. The main thread holds the `Receiver` end, wrapped in a `ChannelSource`, which is what `App<S: PacketSource, I>` actually holds.
 
-| Type | Used in | Description |
+This separation means tests never touch the channel. A test constructs `App` with a `MockPacketSource` directly — no threads, no sockets, no channel required.
+
+### `InterfaceProvider` — testability seam #2
+
+A trait with one method: list the available network interfaces.
+
+```
+InterfaceProvider
+  list_interfaces() → Result<Vec<InterfaceName>, InterfaceError>
+
+Implementations:
+  OsInterfaceProvider   — production: reads from the OS
+  MockInterfaceProvider — tests:      returns a hardcoded list
+```
+
+### `App<S, I>` — central state
+
+`App` is generic over its `PacketSource` (`S`) and `InterfaceProvider` (`I`). In production, `main.rs` supplies the real OS implementations. In tests, mocks are supplied instead. This pattern is called *dependency injection via generics* — it is idiomatic Rust and requires no special framework.
+
+### `AppMode` — startup state machine
+
+The app has two modes:
+
+```
+AppMode::SelectInterface  →  user is choosing an interface from a numbered list
+AppMode::Capturing        →  a capture session is active; TUI is live
+```
+
+If `--interface` is given on the command line, the app starts directly in `Capturing`. Otherwise it starts in `SelectInterface` and transitions when the user makes a selection.
+
+**Forward-looking note:** As modes grow (navigation state in UC-02, live filter input in UC-06), model mode-specific state as enum associated data — e.g., `AppMode::Capturing { selected_row: usize }` — rather than scattering fields across `App`. This keeps each mode's state self-contained and makes illegal states unrepresentable.
+
+### `RawFrame`
+
+The unit of data that crosses the channel from the capture thread to the main thread. It contains the raw Ethernet frame bytes and a timestamp (a `Duration` measured from session start).
+
+### Conventions for `unsafe` code
+
+All `unsafe` blocks are confined to `capture/socket.rs`. No other module contains `unsafe`.
+
+Within `socket.rs`, follow these rules:
+
+- Every `unsafe` block must have a `// SAFETY:` comment explaining which invariant the caller upholds.
+- The raw socket file descriptor (`c_int`) is wrapped in a newtype with a `Drop` implementation that calls `libc::close`. This ensures the fd is always released, even on early return or panic.
+- No `unsafe` pointer arithmetic or transmutes are used outside of the `libc` call sites.
+
+This keeps the `unsafe` surface small, auditable, and — as a learning project — educational about where and why Rust's safety guarantees are being intentionally stepped around.
+
+---
+
+## 7. Error Handling
+
+All errors that occur *before* the TUI launches are written to `stderr` and cause a non-zero exit. The TUI must never start if setup fails.
+
+| Situation | Behaviour | Requirement |
 |---|---|---|
-| `OsInterfaceProvider` | Production binary | Reads from OS (`getifaddrs` or `/proc/net/dev`) |
-| `MockInterfaceProvider` | Tests | Returns a hardcoded `Vec<InterfaceName>` |
+| `--interface` names an interface that does not exist | Print error to stderr, exit non-zero | R-01-09 |
+| Process lacks `CAP_NET_RAW` (raw socket permission) | Print error mentioning `sudo` or `CAP_NET_RAW`, exit non-zero | R-01-10 |
+| No network interfaces found on the system | Print error, exit non-zero | R-01-11 |
+| Interface disappears mid-session | Display error in TUI status bar, exit non-zero | AD-04 |
 
-### 3.8 Packet Parser
-
-Raw bytes from `RawFrame::data` are parsed layer by layer into a structured type:
-
-```rust
-pub struct ParsedPacket {
-    pub number:    u64,
-    pub timestamp: Duration,
-    pub eth:       EthernetHeader,
-    pub network:   Option<NetworkLayer>,   // IPv4, IPv6, ARP, ...
-    pub transport: Option<TransportLayer>, // TCP, UDP, ICMP, ...
-    pub payload:   Payload,                // raw bytes, possibly truncated
-}
-```
-
-The parser is a pure function `fn parse(frame: &RawFrame) -> ParsedPacket` — no I/O, no side effects. This makes it trivially unit-testable with fixture bytes as input.
-
-### 3.9 `PacketBuffer`
-
-An in-memory ring buffer of `ParsedPacket` entries. When the buffer is full, the oldest entry is evicted (R-02-08). The cap is configurable *(configuration mechanism TBD — see § 5)*.
-
-```rust
-pub struct PacketBuffer {
-    packets: VecDeque<ParsedPacket>,
-    cap:     usize,
-}
-```
-
-### 3.10 `FilterState`
-
-Holds the active startup filter (from CLI args) and the active live filter (from the TUI filter bar). Exposes a single predicate:
-
-```rust
-impl FilterState {
-    pub fn matches(&self, packet: &ParsedPacket) -> bool { ... }
-}
-```
-
-Both filters use the shared filter grammar (R-FG-01 through R-FG-04). The grammar parser is a pure function and is independently unit-testable.
+All error variants are defined in `error.rs` as an `AppError` enum. `main.rs` matches on the error and writes the user-facing message to stderr before exiting.
 
 ---
 
-## 4. Concurrency Model *(TBD)*
+## 8. TUI Layout — UC-01 Scope
 
-This is the most significant open architectural decision. The application has two concurrent activities:
+For v0.1, only the packet list and status bar are rendered. The detail pane and stats panel are part of the full layout (defined in R-TUI-01 through R-TUI-06) and are scaffolded but empty until UC-02 onward.
 
-1. **Capture loop** — blocks on `recvfrom` waiting for the next packet from the raw socket.
-2. **TUI event loop** — polls for keyboard events and redraws the terminal at a target frame rate.
+```
+┌──────────────────────────────────────────────────────────────────┐
+│  Packet List                                                     │
+│  (rows appear as frames arrive; column layout defined in UC-02)  │
+│                                                                  │
+│                                                                  │
+│                                                                  │
+├──────────────────────────────────────────────────────────────────┤
+│  Status Bar:  interface: eth0   ● capturing                      │
+└──────────────────────────────────────────────────────────────────┘
+```
 
-These must run concurrently without blocking each other. The three main options:
-
-| Option | Description | Notes |
-|---|---|---|
-| **OS threads + channel** | Capture runs on a dedicated thread; sends `RawFrame` over an `mpsc` channel to the TUI thread | Simple, no async runtime needed. The channel naturally buffers bursts. Probably the right choice for a learning project. |
-| **`tokio` async** | Capture loop is an async task; TUI loop is another task; both driven by `tokio::spawn` | Adds the tokio runtime dep. Raw socket I/O requires `tokio::io::unix::AsyncFd` or blocking thread pool. Complexity may not be justified. |
-| **Single-threaded with non-blocking socket** | Raw socket set to `O_NONBLOCK`; TUI loop polls it alongside terminal events each tick | Simpler dependency footprint. May drop packets if tick rate is too low; requires careful tuning. |
-
-**Recommendation (to be confirmed):** OS threads + `std::sync::mpsc` channel. One thread per concern, no async runtime, maximum clarity.
-
-*Resolve before starting UC-01 implementation.*
-
----
-
-## 5. Open Architecture Questions
-
-These must be resolved before implementing the relevant feature. They map to the Future Questions in [Requirements](Requirements).
-
-| # | Question | Blocks | Source |
-|---|---|---|---|
-| AQ-01 | Concurrency model — threads vs async? (see § 4) | UC-01 implementation | — |
-| AQ-02 | Crate structure — single crate or workspace with a separate capture sub-crate? | Project setup | — |
-| AQ-03 | Configuration mechanism for buffer cap and top-N talkers — CLI flags, config file, or constants? | UC-02, UC-04 | FQ-06 |
-| AQ-04 | Should the interface selection prompt include loopback (`lo`) and virtual interfaces? | UC-01 | FQ-03 |
-| AQ-05 | Mid-session interface failure behaviour — exit, pause, or retry? | UC-01 | FQ-01 |
-| AQ-06 | Minimum terminal dimensions (R-TUI-04 is currently TBD) | All TUI | R-TUI-04 |
-| AQ-07 | Export format fallback for unrecognised file extensions | UC-07 | FQ-04 |
+The full layout with the vertical split (packet list left, detail pane right, stats panel bottom-left) is introduced in UC-02.
 
 ---
 
-## 6. Third-Party Dependencies
+## 9. Dependencies
 
 ### Production
 
-| Crate | Role | Decided? |
-|---|---|---|
-| [`ratatui`](https://crates.io/crates/ratatui) | TUI rendering | Yes |
-| [`crossterm`](https://crates.io/crates/crossterm) | Terminal backend (raw mode, events) | Yes (implied by ratatui crossterm feature) |
-| [`clap`](https://crates.io/crates/clap) | CLI argument parsing | Yes |
+| Crate | Role |
+|---|---|
+| [`ratatui`](https://crates.io/crates/ratatui) | TUI rendering framework |
+| [`crossterm`](https://crates.io/crates/crossterm) | Terminal backend: raw mode, keyboard events, terminal resize (pulled in by ratatui's crossterm feature) |
+| [`clap`](https://crates.io/crates/clap) | CLI argument parsing (derive API) |
+| [`libc`](https://crates.io/crates/libc) | Raw POSIX system call bindings used by the capture layer (`socket`, `recvfrom`, `setsockopt`, etc.) |
 
-No third-party packet capture library is used in production.
+No third-party packet capture library (`pcap`, `pnet`) is used in production.
 
 ### Dev / Test only
 
-| Crate | Role | Decided? |
-|---|---|---|
-| [`rstest`](https://crates.io/crates/rstest) | Parameterised unit tests | Yes |
-| [`assert_cmd`](https://crates.io/crates/assert_cmd) | Process-level CLI tests | Yes |
-| [`predicates`](https://crates.io/crates/predicates) | Assertions for `assert_cmd` | Yes |
-| [`insta`](https://crates.io/crates/insta) | TUI snapshot tests | Yes |
-| [`expectrl`](https://crates.io/crates/expectrl) | PTY interactive tests | Yes |
-| [`mockall`](https://crates.io/crates/mockall) | Mock generation for traits | Yes |
+| Crate | Role |
+|---|---|
+| [`rstest`](https://crates.io/crates/rstest) | Parameterised unit tests (multiple input cases per test function) |
+| [`assert_cmd`](https://crates.io/crates/assert_cmd) | Spawn the compiled binary as a subprocess; assert on exit code, stdout, and stderr |
+| [`predicates`](https://crates.io/crates/predicates) | Fluent string and process assertions, used with `assert_cmd` |
+| [`insta`](https://crates.io/crates/insta) | TUI snapshot tests: render a frame, approve once, detect regressions automatically |
+| [`expectrl`](https://crates.io/crates/expectrl) | PTY-based interactive tests: spawn a real terminal process, send keystrokes, match output |
+| [`mockall`](https://crates.io/crates/mockall) | Auto-generate mock implementations of `PacketSource` and `InterfaceProvider` |
+
+---
+
+## 10. Remaining Open Questions
+
+AQ-03, AQ-06, and AQ-07 are not blocking for UC-01 but must be resolved before implementing the relevant feature. AQ-08 through AQ-11 are design questions to resolve before or during UC-01 implementation.
+
+| # | Question | Blocks | Source |
+|---|---|---|---|
+| AQ-03 | Configuration mechanism for buffer cap and top-N talkers — CLI flags, config file, or compile-time constants? What are the defaults? | UC-02, UC-04 | FQ-06 in Requirements |
+| AQ-06 | Minimum terminal dimensions — R-TUI-04 placeholder must be filled in before any TUI layout is finalised | All TUI (UC-02+) | R-TUI-04 |
+| AQ-07 | Export format fallback when `--output` path has an unrecognised file extension | UC-07 | FQ-04 in Requirements |
+| AQ-08 | `next_packet()` error propagation — the current `Option<RawFrame>` return conflates "no data" with "error/stream ended". Should this be `Result<Option<RawFrame>, CaptureError>` to properly surface mid-session failures per AD-04? | Writing `App` / `capture/mod.rs` | Architecture review |
+| AQ-09 | `RawFrame` timestamp ownership — who records the session start time? The capture thread (start time passed in on spawn) or the main thread (computes delta when the frame is received)? | Writing `RawFrame` / capture thread | Architecture review |
+| AQ-10 | UC-01 frame storage — `PacketBuffer` (`src/buffer.rs`) is deferred to UC-02, but the event loop must store frames somewhere. UC-01 placeholder: a plain `Vec<RawFrame>` field on `App`? | Writing `App` event loop | Architecture review |
+| AQ-11 | Interface selection rendering — does `render()` in `tui/ui.rs` dispatch on `AppMode`, or is there a separate render path for `SelectInterface` mode? Sketch the layout before implementation. | Writing `tui/ui.rs` | UC-01 implementation |
