@@ -172,6 +172,26 @@ Tier 4 — Privileged / Live (local only)
 
 ## 6. Test Cases — UC-01 / R-01
 
+### 6.0 — Implemented Test Index
+
+Tests currently written and passing. Each test carries a `// Satisfies:` comment in source referencing its requirement ID.
+
+| Requirement | Description | Tier | Test Function | File |
+|---|---|---|---|---|
+| R-01-01 | `--interface` flag present in CLI | 2 — CLI | `cli_help_flag` | `tests/cli.rs` |
+| R-01-09 | `InterfaceNotFound` error message format | 1 — Unit | `test_interface_not_found_display` | `src/error.rs` |
+| R-01-10 | `PermissionDenied` message mentions sudo / CAP_NET_RAW | 1 — Unit | `test_permission_denied` | `src/error.rs` |
+| R-01-11 | `NoInterfaces` error message format | 1 — Unit | `test_no_interfaces` | `src/error.rs` |
+| — | Unknown flags rejected (CLI robustness) | 2 — CLI | `cli_unknown_flag` | `tests/cli.rs` |
+| — | Version output (bonus) | 2 — CLI | `cli_version_flag` | `tests/cli.rs` |
+
+To find all tests covering a given requirement:
+```bash
+grep -r "Satisfies: R-01-09" packet_sniffer/src packet_sniffer/tests
+```
+
+---
+
 ### R-01-01 — `--interface` flag accepted by the CLI
 
 **Tier:** 1 — Unit (arg parsing)
